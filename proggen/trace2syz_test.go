@@ -314,6 +314,24 @@ func deviceOpenArgs(t *testing.T, p *prog.Prog) (int64, int64) {
 	return 0, 0
 }
 
+// TestNvidiaUVMDestroyRangeGroup pins the value-based match for the UVM
+// command that used to fall through as a raw _IOC(0,0,0x18,0).
+func TestNvidiaUVMDestroyRangeGroup(t *testing.T) {
+	// The raw _IOC form exercises value matching; the symbolic form is what the
+	// rebuilt strace now emits and also requires the constant in the description.
+	for _, cmd := range []string{"24", "UVM_DESTROY_RANGE_GROUP"} {
+		t.Run(cmd, func(t *testing.T) {
+			test := `openat(AT_FDCWD, "\x2f\x64\x65\x76\x2f\x6e\x76\x69\x64\x69\x61\x2d\x75\x76\x6d", O_RDWR) = 3` + "\n" +
+				fmt.Sprintf(`ioctl(3, %s, {range_group_handle=0x1234, rm_status=0}) = 0`, cmd)
+			p := parseSingleTrace(t, test).Prog
+			expected := []string{"mmap", "syz_open_dev$nvidia_uvm", "ioctl$UVM_DESTROY_RANGE_GROUP"}
+			if err := testMatchingCallSequence(p.Calls, expected); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // TestOpenDevBinding pins that a device open becomes syz_open_dev$<dev> with the
 // device index captured from the path and the open mode in the flags slot, for
 // both open() and openat(). The open() arity matters: syz_open_dev takes
@@ -353,4 +371,3 @@ func TestOpenDevBinding(t *testing.T) {
 		}
 	}
 }
-
