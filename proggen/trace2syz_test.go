@@ -371,3 +371,20 @@ func TestOpenDevBinding(t *testing.T) {
 		}
 	}
 }
+
+// TestPathArgIndexCoversAbsolutePathCalls pins the calls whose path argument
+// syzkaller validates. The mps trace's server subtree calls statfs and mknodat
+// with absolute paths; missing either entry makes the whole converted program
+// unloadable ("escaping filename").
+func TestPathArgIndexCoversAbsolutePathCalls(t *testing.T) {
+	cases := map[string]int{
+		"open": 0, "statfs": 0, "statfs64": 0, "statx": 0, "mknod": 0,
+		"execve": 0, "symlink": 1, "openat": 1, "mknodat": 1, "utimensat": 1,
+		"ioctl": -1, "write": -1,
+	}
+	for call, want := range cases {
+		if got := pathArgIndex(call); got != want {
+			t.Errorf("pathArgIndex(%q) = %d, want %d", call, got, want)
+		}
+	}
+}

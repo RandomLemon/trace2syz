@@ -68,8 +68,11 @@ func (tree *TraceTree) add(call *Syscall) *Syscall {
 		}
 	}
 	c := tree.TraceMap[call.Pid].add(call)
-	if c.CallName == "clone" && !c.Paused {
-		tree.Ptree[c.Pid] = append(tree.Ptree[c.Pid], c.Ret)
+	switch c.CallName {
+	case "clone", "vfork", "fork":
+		if !c.Paused {
+			tree.Ptree[c.Pid] = append(tree.Ptree[c.Pid], c.Ret)
+		}
 	}
 	return c
 }

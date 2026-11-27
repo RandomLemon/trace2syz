@@ -106,6 +106,19 @@ func TestParseLoop1Child(t *testing.T) {
 	}
 }
 
+func TestParseLoopVforkChild(t *testing.T) {
+	data := `1 vfork() = 2` + "\n" +
+		`2 read() = 16`
+
+	tree := ParseLoop(data)
+	if len(tree.Ptree[tree.RootPid]) != 1 || tree.Ptree[tree.RootPid][0] != 2 {
+		t.Fatalf("vfork child 2 not recorded: %v", tree.Ptree[tree.RootPid])
+	}
+	if len(tree.TraceMap[2].Calls) != 1 {
+		t.Fatalf("Child trace should have only 1 call. Got %d\n", len(tree.TraceMap[2].Calls))
+	}
+}
+
 func TestParseLoop2Childs(t *testing.T) {
 	data2Childs := `1 open() = 3` + "\n" +
 		`1 clone() = 2` + "\n" +
