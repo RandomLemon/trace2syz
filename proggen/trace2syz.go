@@ -125,6 +125,10 @@ type Context struct {
 	CallToCover       map[*prog.Call][]uint64
 	Call2Variant      *CallVariantMap
 	DependsOn         map[*prog.Call]map[*prog.Call]int
+	// ExplicitDir is true when the field being generated carries its own
+	// direction attribute (e.g. hObjectNew `(inout)`), as opposed to inheriting
+	// inout from the enclosing pointer.
+	ExplicitDir bool
 }
 
 func newContext(target *prog.Target, variantMap *CallVariantMap) (ctx *Context) {
@@ -471,11 +475,17 @@ func evalFields(syzFields []prog.Field, straceFields []parser.IrType, dir prog.D
 		if prog.IsPad(syzFields[i].Type) {
 			args = append(args, syzFields[i].DefaultArg(fldDir))
 		} else {
+			// Distinguish an explicit field direction from one inherited from
+			// the enclosing inout pointer: only explicitly marked resource
+			// fields are producers.  Otherwise every input field of
+			// ptr[inout, nv_ioctl_os_event] would shadow the real producer.
+			ctx.ExplicitDir = fldDir != dir
 			if j >= len(straceFields) {
 				args = append(args, genDefaultArg(syzFields[i].Type, fldDir, ctx))
 			} else {
 				args = append(args, genArgs(syzFields[i].Type, fldDir, straceFields[j], ctx))
 			}
+			ctx.ExplicitDir = false
 			j++
 		}
 	}
@@ -770,8 +780,21 @@ func genConst(syzType prog.Type, dir prog.Dir, traceType parser.IrType, ctx *Con
 }
 
 func genResource(syzType *prog.ResourceType, dir prog.Dir, traceType parser.IrType, ctx *Context) prog.Arg {
-	if dir == prog.DirOut {
+	// (out) fields and explicitly-marked (inout) fields are producers: the
+	// executor copies the field out after the call and consumers reference the
+	// result.  Inputs that merely inherit inout from the enclosing pointer
+	// (nv_ioctl_os_event's hClient/hDevice/fd) stay consumers; caching them as
+	// producers would shadow the real alloc/open producer for the same numeric
+	// value and break both the handle dataflow and the ioctl variant lookup.
+	explicitInOut := dir == prog.DirInOut && ctx.ExplicitDir && syzType.Desc.Kind[0] != "fd"
+	if dir == prog.DirOut || explicitInOut {
 		log.Logf(2, "Resource returned by call argument: %s", traceType.String())
+		// Keep the fallback at the resource default: the executor copies an
+		// inout field into the request before the call, and the traced value
+		// is the post-call handle.  Writing it back would make the driver see
+		// a non-zero hObjectNew in the allocation request and reject it.
+		// (inout only exists so pre-C7 corpus programs, which carry the
+		// post-call value, still pass out-resource validation.)
 		res := prog.MakeResultArg(syzType, dir, nil, syzType.Default())
 		ctx.ReturnCache.cache(syzType, traceType, res)
 		return res

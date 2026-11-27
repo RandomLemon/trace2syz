@@ -434,6 +434,49 @@ func TestNvidiaRMControlTypedParamsSize(t *testing.T) {
 	}
 }
 
+// TestNvidiaHandleResourceDataflow pins C7's handle chaining: NV_ESC_RM_ALLOC
+// returns the client handle in the hObjectNew output field, and the later
+// NV_ESC_RM_CONTROL whose h_client/h_object carry the same traced value must
+// reference that field instead of copying the constant.  syzkaller copies the
+// field out after the alloc call, so the fuzzer passes the driver-assigned
+// handle without an executor helper.
+func TestNvidiaHandleResourceDataflow(t *testing.T) {
+	trace := `openat(AT_FDCWD, "\x2f\x64\x65\x76\x2f\x6e\x76\x69\x64\x69\x61\x63\x74\x6c", O_RDWR) = 3` + "\n" +
+		`ioctl(3, NV_ESC_RM_ALLOC, {h_root=0, h_object_parent=0, h_object_new=0xc1d00019, h_class=0x41, p_alloc_parms=0, p_rights_requested=0, params_size=0, flags=0, status=0}) = 0` + "\n" +
+		`ioctl(3, NV_ESC_RM_CONTROL, {h_client=0xc1d00019, h_object=0xc1d00019, cmd=0x101, flags=0, params=0x7ffd00000000, params_size=0x28, status=0}) = 0`
+	p := parseSingleTrace(t, trace).Prog
+	var alloc, ctrl *prog.Call
+	for _, call := range p.Calls {
+		switch call.Meta.Name {
+		case "ioctl$NV_ESC_RM_ALLOC":
+			alloc = call
+		case "ioctl$NV_ESC_RM_CONTROL":
+			ctrl = call
+		}
+	}
+	if alloc == nil || ctrl == nil {
+		t.Fatalf("missing alloc (%v) or control (%v) call", alloc != nil, ctrl != nil)
+	}
+	allocFields := alloc.Args[2].(*prog.PointerArg).Res.(*prog.GroupArg).Inner
+	hNew, ok := allocFields[2].(*prog.ResultArg)
+	if !ok {
+		t.Fatalf("hObjectNew is %T, want result", allocFields[2])
+	}
+	if hNew.Dir() != prog.DirInOut || hNew.Res != nil {
+		t.Fatalf("hObjectNew direction=%v Res=%v, want an inout resource producer", hNew.Dir(), hNew.Res)
+	}
+	ctrlFields := ctrl.Args[2].(*prog.PointerArg).Res.(*prog.GroupArg).Inner
+	for _, idx := range []int{0, 1} { // hClient, hObject
+		arg, ok := ctrlFields[idx].(*prog.ResultArg)
+		if !ok {
+			t.Fatalf("control field %d is %T, want result", idx, ctrlFields[idx])
+		}
+		if arg.Res != hNew {
+			t.Errorf("control field %d does not reference the alloc hObjectNew field", idx)
+		}
+	}
+}
+
 // TestNvidiaRMControlUnmodelledStaysGeneric keeps the fallback: a cmd without
 // a typed slice must remain ioctl$NV_ESC_RM_CONTROL with the raw pointer.
 func TestNvidiaRMControlUnmodelledStaysGeneric(t *testing.T) {

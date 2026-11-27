@@ -87,6 +87,55 @@ func TestSplitKeepsEveryCallAndProducer(t *testing.T) {
 	}
 }
 
+// TestSplitKeepsStructFieldResourceProducer covers C7's non-fd resources: the
+// RM client handle lives in the hObjectNew output field, not in the ioctl
+// return value.  The splitter must treat that field like any other ResultArg
+// producer and carry the allocation into every chunk whose control consumes it.
+func TestSplitKeepsStructFieldResourceProducer(t *testing.T) {
+	var trace strings.Builder
+	trace.WriteString(`openat(AT_FDCWD, "\x2f\x64\x65\x76\x2f\x6e\x76\x69\x64\x69\x61\x63\x74\x6c", O_RDWR) = 3` + "\n")
+	trace.WriteString(`ioctl(3, NV_ESC_RM_ALLOC, {h_root=0, h_object_parent=0, h_object_new=0xc1d00019, h_class=0x41, p_alloc_parms=0, p_rights_requested=0, params_size=0, flags=0, status=0}) = 0` + "\n")
+	for i := range 6 {
+		fmt.Fprintf(&trace, `ioctl(3, NV_ESC_RM_CONTROL, {h_client=0xc1d00019, h_object=0xc1d00019, cmd=0x101, flags=0, params=0x7ffd0000%04x, params_size=0x28, status=0}) = 0`+"\n", i*0x100)
+	}
+	p := parseSingleTrace(t, trace.String()).Prog
+	const maxCalls = 3
+	chunks, err := SplitProg(p, maxCalls)
+	if err != nil {
+		t.Fatalf("SplitProg: %v", err)
+	}
+	controls := 0
+	for ci, chunk := range chunks {
+		if len(chunk.Calls) > maxCalls {
+			t.Errorf("chunk %d has %d calls, limit is %d", ci, len(chunk.Calls), maxCalls)
+		}
+		owners := argOwners(chunk)
+		for _, call := range chunk.Calls {
+			if call.Meta.Name != "ioctl$NV_ESC_RM_CONTROL" {
+				continue
+			}
+			controls++
+			fields := call.Args[2].(*prog.PointerArg).Res.(*prog.GroupArg).Inner
+			hClient, ok := fields[0].(*prog.ResultArg)
+			if !ok || hClient.Res == nil {
+				t.Errorf("chunk %d: hClient lost its producer: %#v", ci, fields[0])
+				continue
+			}
+			prod, ok := owners[hClient.Res]
+			if !ok || prod.Meta.Name != "ioctl$NV_ESC_RM_ALLOC" {
+				t.Errorf("chunk %d: hClient does not reference an alloc in the same chunk", ci)
+			}
+			allocFields := prod.Args[2].(*prog.PointerArg).Res.(*prog.GroupArg).Inner
+			if allocFields[2] != hClient.Res {
+				t.Errorf("chunk %d: hClient references a field other than hObjectNew", ci)
+			}
+		}
+	}
+	if controls != 6 {
+		t.Fatalf("%d controls survived the split, want 6", controls)
+	}
+}
+
 func TestSplitShortProgramIsPassedThrough(t *testing.T) {
 	trace := `open("file", O_CREAT|O_RDWR) = 3` + "\n" + `write(3, "x", 1) = 1`
 	p := parseSingleTrace(t, trace).Prog
