@@ -667,7 +667,19 @@ func genBuffer(syzType *prog.BufferType, dir prog.Dir, traceType parser.IrType, 
 		binary.LittleEndian.PutUint64(bArr, val)
 		bufVal = bArr
 	case *parser.GroupType:
-		return genDefaultArg(syzType, dir, ctx)
+		// strace prints a fixed-size int8 array as [0x10, 0x11, ...].
+		// Descriptions of UUIDs use array[int8, 16], which the compiler
+		// turns into a buffer; binding the elements keeps the UUID (and
+		// the scalar fields after it) instead of substituting a default.
+		// A group that is really a struct (nested fields) keeps the old
+		// behaviour.
+		for _, elem := range a.Elems {
+			expr, ok := elem.(parser.Expression)
+			if !ok {
+				return genDefaultArg(syzType, dir, ctx)
+			}
+			bufVal = append(bufVal, byte(expr.Eval(ctx.Target)))
+		}
 	case *parser.Field:
 		return genArgs(syzType, dir, a.Val, ctx)
 	default:

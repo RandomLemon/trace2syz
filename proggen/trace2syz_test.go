@@ -1,6 +1,7 @@
 package proggen
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"testing"
@@ -329,6 +330,49 @@ func TestNvidiaUVMDestroyRangeGroup(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+// TestNvidiaUVMUUIDArrayBinding pins the field binding of UVM_MIGRATE, whose
+// second field is the 16-byte NvProcessorUuid.  A UUID is described as
+// array[int8, 16], which the compiler turns into a buffer, while strace prints
+// it as [0x10, 0x11, ...].  Before genBuffer handled a bracketed group the
+// buffer fell back to its default, so every migrated seed carried an all-zero
+// UUID even though the trace had the real one.
+func TestNvidiaUVMUUIDArrayBinding(t *testing.T) {
+	test := `openat(AT_FDCWD, "\x2f\x64\x65\x76\x2f\x6e\x76\x69\x64\x69\x61\x2d\x75\x76\x6d", O_RDWR) = 3` + "\n" +
+		`ioctl(3, UVM_MIGRATE, {base=0xf000, length=0x10000, destination_uuid=[0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f], flags=0x1, semaphore_address=0x1234, semaphore_payload=0x77, cpu_numa_node=0xffffffffffffffff, user_space_start=0x1, user_space_length=0x2, rm_status=0xa}) = 0`
+	p := parseSingleTrace(t, test).Prog
+	expected := []string{"mmap", "syz_open_dev$nvidia_uvm", "ioctl$UVM_MIGRATE"}
+	if err := testMatchingCallSequence(p.Calls, expected); err != nil {
+		t.Fatal(err)
+	}
+
+	ptr, ok := p.Calls[2].Args[2].(*prog.PointerArg)
+	if !ok {
+		t.Fatalf("argument 2 is %T, want pointer", p.Calls[2].Args[2])
+	}
+	params, ok := ptr.Res.(*prog.GroupArg)
+	if !ok {
+		t.Fatalf("pointee is %T, want group", ptr.Res)
+	}
+	if len(params.Inner) != 12 {
+		t.Fatalf("uvm_migrate_params has %d fields, want 12", len(params.Inner))
+	}
+	uuid, ok := params.Inner[2].(*prog.DataArg)
+	if !ok {
+		t.Fatalf("destination_uuid is %T, want data", params.Inner[2])
+	}
+	want := []byte{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+		0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f}
+	if got := uuid.Data(); !bytes.Equal(got, want) {
+		t.Errorf("destination_uuid = % x, want % x", got, want)
+	}
+	if got := params.Inner[5].(*prog.ConstArg).Val; got != 0x1234 {
+		t.Errorf("semaphore_address = %#x, want 0x1234 (field shifted by a dropped UUID?)", got)
+	}
+	if got := params.Inner[10].(*prog.ConstArg).Val; got != 0xa {
+		t.Errorf("rm_status = %#x, want 0xa", got)
 	}
 }
 
