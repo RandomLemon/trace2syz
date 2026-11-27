@@ -315,6 +315,136 @@ func deviceOpenArgs(t *testing.T, p *prog.Prog) (int64, int64) {
 	return 0, 0
 }
 
+// TestNvidiaRMControlTypedVariants pins the NV_ESC_RM_CONTROL sub-command
+// dispatch: every variant shares the same ioctl request, so the nested
+// NVOS54::cmd value selects the typed description and its params block is
+// bound field-by-field instead of staying a raw pointer.
+func TestNvidiaRMControlTypedVariants(t *testing.T) {
+	tests := []struct {
+		name       string
+		cmd        string
+		params     string
+		size       string
+		wantCall   string
+		wantFields int
+		wantIndex  int
+		wantValue  uint64
+	}{
+		{
+			name:       "addr_space_type",
+			cmd:        "0xd01",
+			params:     "{h_object=0x2b, map_flags=0x0, addr_space_type=0x2}",
+			size:       "0xc",
+			wantCall:   "ioctl$NV_ESC_RM_CONTROL_CLIENT_GET_ADDR_SPACE_TYPE",
+			wantFields: 3,
+			wantIndex:  2,
+			wantValue:  0x2,
+		},
+		{
+			name:       "class_engineid",
+			cmd:        "0x906f0101",
+			params:     "{h_object=0x2b, class_engine_id=0x1, class_id=0x5, engine_id=0x2}",
+			size:       "0x10",
+			wantCall:   "ioctl$NV_ESC_RM_CONTROL_GET_CLASS_ENGINEID",
+			wantFields: 4,
+			wantIndex:  3,
+			wantValue:  0x2,
+		},
+		{
+			name:       "work_submit_token",
+			cmd:        "0xc36f0108",
+			params:     "{work_submit_token=0x77}",
+			size:       "0x4",
+			wantCall:   "ioctl$NV_ESC_RM_CONTROL_GPFIFO_GET_WORK_SUBMIT_TOKEN",
+			wantFields: 1,
+			wantIndex:  0,
+			wantValue:  0x77,
+		},
+		{
+			name:       "channellist",
+			cmd:        "0x80170d",
+			params:     "{num_channels=0x1, p_channel_handle_list=0x1, p_channel_list=0x2}",
+			size:       "0x18",
+			wantCall:   "ioctl$NV_ESC_RM_CONTROL_FIFO_GET_CHANNELLIST",
+			wantFields: 4, // includes the 4-byte pad
+			wantIndex:  0,
+			wantValue:  0x1,
+		},
+		{
+			name:       "ctx_buffer_size",
+			cmd:        "0x20801218",
+			params:     "{h_channel=0x2b, total_buffer_size=0x4000}",
+			size:       "0x10",
+			wantCall:   "ioctl$NV_ESC_RM_CONTROL_GR_GET_CTX_BUFFER_SIZE",
+			wantFields: 3, // includes the 4-byte pad
+			wantIndex:  2,
+			wantValue:  0x4000,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			trace := `openat(AT_FDCWD, "\x2f\x64\x65\x76\x2f\x6e\x76\x69\x64\x69\x61\x63\x74\x6c", O_RDWR) = 3` + "\n" +
+				fmt.Sprintf(`ioctl(3, NV_ESC_RM_CONTROL, {h_client=0x2b, h_object=0x2b, cmd=%s, flags=0x0, params=%s, params_size=%s, status=0}) = 0`,
+					test.cmd, test.params, test.size)
+			p := parseSingleTrace(t, trace).Prog
+			expected := []string{"mmap", "syz_open_dev$nvidiactl", test.wantCall}
+			if err := testMatchingCallSequence(p.Calls, expected); err != nil {
+				t.Fatal(err)
+			}
+			ptr, ok := p.Calls[2].Args[2].(*prog.PointerArg)
+			if !ok {
+				t.Fatalf("argument 2 is %T, want pointer", p.Calls[2].Args[2])
+			}
+			outer, ok := ptr.Res.(*prog.GroupArg)
+			if !ok {
+				t.Fatalf("pointee is %T, want group", ptr.Res)
+			}
+			if len(outer.Inner) != 7 {
+				t.Fatalf("nvos54 has %d fields, want 7", len(outer.Inner))
+			}
+			paramsPtr, ok := outer.Inner[4].(*prog.PointerArg)
+			if !ok {
+				t.Fatalf("params is %T, want pointer", outer.Inner[4])
+			}
+			params, ok := paramsPtr.Res.(*prog.GroupArg)
+			if !ok {
+				t.Fatalf("params pointee is %T, want group", paramsPtr.Res)
+			}
+			if len(params.Inner) != test.wantFields {
+				t.Fatalf("params has %d fields, want %d", len(params.Inner), test.wantFields)
+			}
+			if got := params.Inner[test.wantIndex].(*prog.ConstArg).Val; got != test.wantValue {
+				t.Errorf("params[%d] = %#x, want %#x", test.wantIndex, got, test.wantValue)
+			}
+		})
+	}
+}
+
+// TestNvidiaRMControlTypedParamsSize checks that the typed variant's
+// paramsSize is derived from the params struct, so the driver receives the
+// SDK sizeof instead of the traced pointer's former byte-array size.
+func TestNvidiaRMControlTypedParamsSize(t *testing.T) {
+	trace := `openat(AT_FDCWD, "\x2f\x64\x65\x76\x2f\x6e\x76\x69\x64\x69\x61\x63\x74\x6c", O_RDWR) = 3` + "\n" +
+		`ioctl(3, NV_ESC_RM_CONTROL, {h_client=0x2b, h_object=0x2b, cmd=0x20801218, flags=0x0, params={h_channel=0x2b, total_buffer_size=0x4000}, params_size=0x10, status=0}) = 0`
+	p := parseSingleTrace(t, trace).Prog
+	ptr := p.Calls[2].Args[2].(*prog.PointerArg)
+	outer := ptr.Res.(*prog.GroupArg)
+	if got := outer.Inner[5].(*prog.ConstArg).Val; got != 16 {
+		t.Errorf("paramsSize = %d, want 16", got)
+	}
+}
+
+// TestNvidiaRMControlUnmodelledStaysGeneric keeps the fallback: a cmd without
+// a typed slice must remain ioctl$NV_ESC_RM_CONTROL with the raw pointer.
+func TestNvidiaRMControlUnmodelledStaysGeneric(t *testing.T) {
+	trace := `openat(AT_FDCWD, "\x2f\x64\x65\x76\x2f\x6e\x76\x69\x64\x69\x61\x63\x74\x6c", O_RDWR) = 3` + "\n" +
+		`ioctl(3, NV_ESC_RM_CONTROL, {h_client=0x2b, h_object=0x2b, cmd=0x101, flags=0x0, params=0x7ffd00000000, params_size=0x28, status=0}) = 0`
+	p := parseSingleTrace(t, trace).Prog
+	if got, want := p.Calls[len(p.Calls)-1].Meta.Name, "ioctl$NV_ESC_RM_CONTROL"; got != want {
+		t.Fatalf("selected %q, want %q", got, want)
+	}
+}
+
 // TestNvidiaUVMDestroyRangeGroup pins the value-based match for the UVM
 // command that used to fall through as a raw _IOC(0,0,0x18,0).
 func TestNvidiaUVMDestroyRangeGroup(t *testing.T) {

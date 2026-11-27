@@ -13,6 +13,16 @@ type pair struct {
 	A string
 	B string
 }
+
+// controlIoctlKey identifies a typed variant nested behind a generic ioctl
+// request, e.g. NV_ESC_RM_CONTROL + NVOS54.cmd.  The request value alone maps
+// every sub-command to the same generic variant, so the nested cmd value is the
+// only discriminator.
+type controlIoctlKey struct {
+	fdType  string
+	request uint64
+	control uint64
+}
 type sock struct {
 	domain   uint64
 	level    uint64
@@ -29,6 +39,7 @@ type CallVariantMap struct {
 	Socket          map[sock]string
 	SocketPair      map[sock]string
 	Ioctl           map[pair]string
+	ControlIoctl    map[controlIoctlKey]string
 	Open            []openPattern
 	Dup             map[string]string
 	GetSetsockopt   map[pair]string
@@ -115,6 +126,7 @@ func (c *CallVariantMap) buildIoctlMap(variants []*prog.Syscall) {
 			continue
 		}
 		resourceName := resArg.TypeName
+		suffix := strings.Split(variant.Name, "$")[1]
 		var p pair
 		switch a := variant.Args[1].Type.(type) {
 		case *prog.ConstType:
@@ -127,18 +139,51 @@ func (c *CallVariantMap) buildIoctlMap(variants []*prog.Syscall) {
 			// ioctl$sock_SIOCGIFINDEX and ioctl$sock_SIOCGIFINDEX_80211 --
 			// and overwriting would select the later one arbitrarily.
 			if _, ok := c.Ioctl[p]; !ok {
-				c.Ioctl[p] = strings.Split(variant.Name, "$")[1]
+				c.Ioctl[p] = suffix
 			}
+			c.addControlIoctl(variant, resourceName, a.Val, suffix)
 		case *prog.FlagsType:
 			for _, val := range a.Vals {
 				p.A = resourceName
 				p.B = fmt.Sprint(val)
 				if _, ok := c.Ioctl[p]; !ok {
-					c.Ioctl[p] = strings.Split(variant.Name, "$")[1]
+					c.Ioctl[p] = suffix
 				}
+				c.addControlIoctl(variant, resourceName, val, suffix)
 			}
 		}
 
+	}
+}
+
+// addControlIoctl records variants whose real discriminator lives in a struct
+// field (currently NVOS54::cmd).  Generic variants such as nvos54 carry an
+// IntType cmd and are therefore not registered here.
+func (c *CallVariantMap) addControlIoctl(variant *prog.Syscall, fdType string, request uint64, suffix string) {
+	if len(variant.Args) < 3 {
+		return
+	}
+	ptr, ok := variant.Args[2].Type.(*prog.PtrType)
+	if !ok {
+		return
+	}
+	str, ok := ptr.Elem.(*prog.StructType)
+	if !ok {
+		return
+	}
+	for _, f := range str.Fields {
+		if f.Name != "cmd" {
+			continue
+		}
+		cmd, ok := f.Type.(*prog.ConstType)
+		if !ok {
+			return
+		}
+		key := controlIoctlKey{fdType: fdType, request: request, control: cmd.Val}
+		if _, exists := c.ControlIoctl[key]; !exists {
+			c.ControlIoctl[key] = suffix
+		}
+		return
 	}
 }
 
@@ -306,6 +351,7 @@ func NewCall2VariantMap() (c *CallVariantMap) {
 		Socket:          make(map[sock]string),
 		SocketPair:      make(map[sock]string),
 		Ioctl:           make(map[pair]string),
+		ControlIoctl:    make(map[controlIoctlKey]string),
 		Dup:             make(map[string]string),
 		GetSetsockopt:   make(map[pair]string),
 		ConnectionCalls: make(map[string]string),
@@ -391,13 +437,29 @@ func ioctl(ctx *Context) {
 	}
 	switch a := arg.Type().(type) {
 	case *prog.ResourceType:
-		// Start with most descriptive type and see if there is a match
-		// Then work backwards to more general resource types
+		val := ctx.CurrentStraceCall.Args[1].(parser.Expression).Eval(ctx.Target)
+		// Start with the most descriptive resource type and work backwards to
+		// more general ones.
+		//
+		// A typed sub-command variant shares its ioctl request with the generic
+		// one (NV_ESC_RM_CONTROL covers every NVOS54::cmd), so the request value
+		// alone would always pick the generic variant.  Consult the nested
+		// control command first; when it is absent or unmodelled this is a
+		// no-op and the ordinary request table below decides.
+		if control, ok := ioctlControlCmd(ctx); ok {
+			for i := len(a.Desc.Kind) - 1; i > -1; i-- {
+				key := controlIoctlKey{fdType: a.Desc.Kind[i], request: val, control: control}
+				if suffix, ok := ctx.Call2Variant.ControlIoctl[key]; ok {
+					syzName := ctx.CurrentStraceCall.CallName + "$" + suffix
+					ctx.CurrentSyzCall.Meta = ctx.Target.SyscallMap[syzName]
+					return
+				}
+			}
+		}
 		var suffix string
 		var p pair
 		for i := len(a.Desc.Kind) - 1; i > -1; i-- {
 			fdType = a.Desc.Kind[i]
-			val := ctx.CurrentStraceCall.Args[1].(parser.Expression).Eval(ctx.Target)
 			p.A = fdType
 			p.B = fmt.Sprint(val)
 			if suffix = ctx.Call2Variant.Ioctl[p]; suffix == "" {
@@ -406,6 +468,42 @@ func ioctl(ctx *Context) {
 			syzName := ctx.CurrentStraceCall.CallName + "$" + suffix
 			ctx.CurrentSyzCall.Meta = ctx.Target.SyscallMap[syzName]
 			return
+		}
+	}
+}
+
+// ioctlControlCmd extracts the nested struct field named "cmd" from the ioctl
+// argument, following the same unwrapping as genArgs: a struct printed directly
+// or behind "&{...}" may arrive as a GroupType or a Field.
+func ioctlControlCmd(ctx *Context) (uint64, bool) {
+	if len(ctx.CurrentStraceCall.Args) < 3 {
+		return 0, false
+	}
+	arg := ctx.CurrentStraceCall.Args[2]
+	for {
+		switch a := arg.(type) {
+		case *parser.Field:
+			arg = a.Val
+		case *parser.PointerType:
+			if a.Res == nil {
+				return 0, false
+			}
+			arg = a.Res
+		case *parser.GroupType:
+			for _, elem := range a.Elems {
+				f, ok := elem.(*parser.Field)
+				if !ok || f.Key != "cmd" {
+					continue
+				}
+				expr, ok := f.Val.(parser.Expression)
+				if !ok {
+					return 0, false
+				}
+				return expr.Eval(ctx.Target), true
+			}
+			return 0, false
+		default:
+			return 0, false
 		}
 	}
 }
