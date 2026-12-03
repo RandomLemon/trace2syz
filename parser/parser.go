@@ -9,12 +9,13 @@ import (
 )
 
 const (
-	maxBufferSize = 64 * 1024 * 1024 // maxBufferSize is maximum size for buffer
-	coverDelim    = ","              // Delimiter to split instructions in trace e.g. Cover:0x734,0x735
-	coverID       = "Cover:"         // CoverID is the indicator that the line in the trace is the coverage
-	sysrestart    = "ERESTART"       // SYSRESTART corresponds to the error code of ERESTART.
-	signalPlus    = "+++"            // SignalPlus marks +++
-	signalMinus   = "---"            // SignalPlus marks ---
+	maxBufferSize  = 64 * 1024 * 1024  // maxBufferSize is maximum size for buffer
+	coverDelim     = ","               // Delimiter to split instructions in trace e.g. Cover:0x734,0x735
+	coverID        = "Cover:"          // CoverID is the indicator that the line in the trace is the coverage
+	sysrestart     = "ERESTART"        // SYSRESTART corresponds to the error code of ERESTART.
+	restartSyscall = "restart_syscall" // signal-interrupted syscall restarted by the kernel
+	signalPlus     = "+++"             // SignalPlus marks +++
+	signalMinus    = "---"             // SignalPlus marks ---
 )
 
 func parseCoverage(line string) []uint64 {
@@ -59,7 +60,8 @@ func ParseLoop(data string) (tree *TraceTree) {
 		restart := strings.Contains(line, sysrestart)
 		signalPlus := strings.Contains(line, signalPlus)
 		signalMinus := strings.Contains(line, signalMinus)
-		shouldSkip := restart || signalPlus || signalMinus
+		restarted := strings.Contains(line, restartSyscall)
+		shouldSkip := restart || restarted || signalPlus || signalMinus
 		if shouldSkip {
 			continue
 		}

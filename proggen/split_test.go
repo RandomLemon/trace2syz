@@ -148,11 +148,23 @@ func TestSplitShortProgramIsPassedThrough(t *testing.T) {
 	}
 }
 
-func TestSplitErrorsWhenProducerClosureExceedsLimit(t *testing.T) {
+func TestSplitTruncatesWhenProducerClosureExceedsLimit(t *testing.T) {
 	trace := `open("file", O_CREAT|O_RDWR) = 3` + "\n" + `write(3, "x", 1) = 1`
 	p := parseSingleTrace(t, trace).Prog
-	// A write needs the open that produces its fd plus itself: 2 calls.
-	if _, err := SplitProg(p, 1); err == nil {
-		t.Fatal("expected an error when a call needs more than maxCalls calls")
+	// A write needs the open that produces its fd plus itself: 2 calls, so
+	// with maxCalls=1 the producer cannot travel with it.  The splitter must
+	// still emit the write with a reset fd rather than fail the conversion.
+	chunks, err := SplitProg(p, 1)
+	if err != nil {
+		t.Fatalf("SplitProg: %v", err)
+	}
+	for ci, chunk := range chunks {
+		if len(chunk.Calls) > 1 {
+			t.Fatalf("chunk %d has %d calls, limit is 1", ci, len(chunk.Calls))
+		}
+	}
+	last := chunks[len(chunks)-1]
+	if name := last.Calls[0].Meta.Name; !strings.HasPrefix(name, "write") {
+		t.Fatalf("last chunk kept %q, want the write call", name)
 	}
 }

@@ -2,6 +2,7 @@ package proggen
 
 import (
 	"fmt"
+	"os"
 	"slices"
 
 	"github.com/google/syzkaller/prog"
@@ -81,7 +82,29 @@ func SplitProg(p *prog.Prog, maxCalls int) ([]*prog.Prog, error) {
 	for i := range n {
 		add := close(i)
 		if len(add) > maxCalls {
-			return nil, fmt.Errorf("split: call #%d needs %d calls, limit is %d", i, len(add), maxCalls)
+			// No standalone program of at most maxCalls calls can contain this
+			// call: its producer closure is deeper (e.g. the long fd-dup chain
+			// in an MPS server program).  Keep the call with its newest
+			// producers; RemoveCall below resets references to the dropped
+			// older ones, so the chunk still validates and keeps the call
+			// shape as a seed.
+			fmt.Fprintf(os.Stderr, "split: call #%d (%s) closure %d > %d, truncating producers\n",
+				i, p.CallName(i), len(add), maxCalls)
+			if len(cur) > 0 {
+				chunks = append(chunks, cur)
+				cur = map[int]bool{}
+			}
+			keep := make([]int, 0, len(add))
+			for k := range add {
+				keep = append(keep, k)
+			}
+			slices.Sort(keep)
+			chunk := make(map[int]bool, maxCalls)
+			for _, k := range keep[len(keep)-maxCalls:] {
+				chunk[k] = true
+			}
+			chunks = append(chunks, chunk)
+			continue
 		}
 		if len(cur) > 0 {
 			total := len(cur)
